@@ -1,0 +1,335 @@
+{
+  "name": "TIMEFRAME-04-GranularityValidation",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "weeks",
+              "weeksInterval": 1
+            }
+          ]
+        },
+        "triggerTimes": {
+          "item": [
+            {
+              "day": 1,
+              "hour": 9,
+              "minute": 0
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "duplicateItem": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "scope-product",
+              "name": "product_filter",
+              "value": "PLACEHOLDER_PRODUCT_ID",
+              "type": "string"
+            },
+            {
+              "id": "scope-team",
+              "name": "team_filter",
+              "value": "PLACEHOLDER_TEAM_ID",
+              "type": "string"
+            },
+            {
+              "id": "slack",
+              "name": "slack_channel",
+              "value": "#PLACEHOLDER_CHANNEL",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-scope",
+      "name": "Set Scope Variables",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [450, 300],
+      "notes": "Configure scope:\n- product_filter: ProductBoard product ID\n- team_filter: ProductBoard team ID\n- slack_channel: Target Slack channel\n\nGranularity Rules:\n- <1 quarter (90 days): day granularity\n- <6 months (180 days): month granularity\n- >6 months: quarter or year granularity"
+    },
+    {
+      "parameters": {
+        "url": "https://api.productboard.com/features",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "product_id",
+              "value": "={{ $json.product_filter }}"
+            },
+            {
+              "name": "team_id",
+              "value": "={{ $json.team_filter }}"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "paginationMode": "responseContainsNextURL",
+            "nextURL": "={{ $response.body.links?.next }}",
+            "paginationCompleteWhen": "responseEmpty"
+          }
+        }
+      },
+      "id": "get-features",
+      "name": "Get Features from ProductBoard",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [650, 300],
+      "notes": "Fetches all features with timeframes",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "PLACEHOLDER_PRODUCTBOARD_CREDENTIAL",
+          "name": "ProductBoard - PLACEHOLDER_MANAGER"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Validate timeframe granularity matches distance\n// Rules:\n// - Starting within 1 quarter (90 days): use 'day' granularity\n// - Starting within 6 months (180 days): use 'month' granularity  \n// - Starting >6 months: use 'quarter' or 'year' granularity\n\nconst features = $input.all();\nconst today = new Date();\ntoday.setHours(0, 0, 0, 0);\n\nconst violations = [];\n\nfeatures.forEach(item => {\n  const feature = item.json;\n  const timeframe = feature.timeframe || {};\n  \n  if (!timeframe.startDate || !timeframe.granularity) return;\n  \n  const startDate = new Date(timeframe.startDate);\n  const daysUntilStart = Math.floor((startDate - today) / (1000 * 60 * 60 * 24));\n  const granularity = timeframe.granularity.toLowerCase();\n  \n  // Determine expected granularity\n  let expectedGranularity;\n  let rule;\n  \n  if (daysUntilStart < 90) {\n    expectedGranularity = 'day';\n    rule = '<1 quarter: use day granularity';\n  } else if (daysUntilStart < 180) {\n    expectedGranularity = 'month';\n    rule = '<6 months: use month granularity';\n  } else {\n    expectedGranularity = ['quarter', 'year'];\n    rule = '>6 months: use quarter or year granularity';\n  }\n  \n  // Check for violation\n  let isViolation = false;\n  if (Array.isArray(expectedGranularity)) {\n    isViolation = !expectedGranularity.includes(granularity);\n  } else {\n    isViolation = granularity !== expectedGranularity;\n  }\n  \n  if (isViolation) {\n    violations.push({\n      json: {\n        id: feature.id,\n        name: feature.name,\n        url: `https://portal.productboard.com/features/${feature.id}`,\n        owner: feature.owner?.email || 'Unassigned',\n        owner_name: feature.owner?.name || 'Unassigned',\n        team: feature.teams?.[0]?.name || 'Unknown',\n        start_date: timeframe.startDate,\n        days_until_start: daysUntilStart,\n        current_granularity: granularity,\n        expected_granularity: Array.isArray(expectedGranularity) ? expectedGranularity.join(' or ') : expectedGranularity,\n        rule: rule\n      }\n    });\n  }\n});\n\nreturn violations;"
+      },
+      "id": "validate-granularity",
+      "name": "Validate Granularity Rules",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [850, 300],
+      "notes": "Validates that timeframe granularity matches distance from today"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Group violations by owner and team for reporting\nconst violations = $input.all();\n\nconst byOwner = {};\nconst byTeam = {};\n\nviolations.forEach(item => {\n  const owner = item.json.owner;\n  const team = item.json.team;\n  \n  // Group by owner\n  if (!byOwner[owner]) {\n    byOwner[owner] = {\n      owner: owner,\n      owner_name: item.json.owner_name,\n      features: []\n    };\n  }\n  byOwner[owner].features.push({\n    id: item.json.id,\n    name: item.json.name,\n    url: item.json.url,\n    days_until_start: item.json.days_until_start,\n    current_granularity: item.json.current_granularity,\n    expected_granularity: item.json.expected_granularity,\n    rule: item.json.rule\n  });\n  \n  // Group by team\n  if (!byTeam[team]) {\n    byTeam[team] = {\n      team: team,\n      features: [],\n      owners: new Set()\n    };\n  }\n  byTeam[team].features.push({\n    id: item.json.id,\n    name: item.json.name,\n    url: item.json.url,\n    owner_name: item.json.owner_name\n  });\n  byTeam[team].owners.add(item.json.owner_name);\n});\n\n// Return both owner and team summaries\nconst results = [];\n\n// Add owner summaries\nObject.values(byOwner).forEach(group => {\n  results.push({\n    json: {\n      type: 'owner',\n      owner: group.owner,\n      owner_name: group.owner_name,\n      violation_count: group.features.length,\n      features: group.features\n    }\n  });\n});\n\n// Add team summary (single entry for manager report)\nif (Object.keys(byTeam).length > 0) {\n  const teamSummary = Object.entries(byTeam).map(([team, data]) => ({\n    team: team,\n    violation_count: data.features.length,\n    owners: Array.from(data.owners)\n  }));\n  \n  results.push({\n    json: {\n      type: 'team_summary',\n      teams: teamSummary,\n      total_violations: violations.length\n    }\n  });\n}\n\nreturn results;"
+      },
+      "id": "group-violations",
+      "name": "Group Violations",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1050, 300],
+      "notes": "Groups violations by owner and generates team summary for managers"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-type",
+              "leftValue": "={{ $json.type }}",
+              "rightValue": "owner",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-owner-alert",
+      "name": "If Owner Alert",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1250, 300],
+      "notes": "Routes owner-specific alerts separately from team summaries"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Set Scope Variables').item.json.slack_channel }}\",\n  \"text\": \"📏 Granularity Mismatch Alert\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"📏 Timeframe Granularity Mismatches\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Owner:*\\n{{ $json.owner_name }} ({{ $json.owner }})\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Count:*\\n{{ $json.violation_count }} features\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Features with Incorrect Granularity:*\\n{{ $json.features.map(f => `• <${f.url}|${f.name}> (starts in ${f.days_until_start} days)\\n  Current: *${f.current_granularity}*, Expected: *${f.expected_granularity}*`).join('\\\\n') }}\"\n      }\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Rules:* <90 days = day granularity | <180 days = month granularity | >180 days = quarter or year granularity\"\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "alert-owner",
+      "name": "Alert Owner",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1450, 200],
+      "notes": "Alerts owner about granularity mismatches",
+      "credentials": {
+        "oAuth2Api": {
+          "id": "PLACEHOLDER_SLACK_CREDENTIAL",
+          "name": "Slack OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Set Scope Variables').item.json.slack_channel }}\",\n  \"text\": \"📊 Weekly Granularity Compliance Report\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"📊 Weekly Granularity Compliance Report\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Total Violations:*\\n{{ $json.total_violations }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Teams Affected:*\\n{{ $json.teams.length }}\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Breakdown by Team:*\\n{{ $json.teams.map(t => `• *${t.team}*: ${t.violation_count} violations across ${t.owners.length} owners (${t.owners.join(', ')})`).join('\\\\n') }}\"\n      }\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"Individual owners have been notified. Target: >90% compliance.\"\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "manager-report",
+      "name": "Send Manager Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1450, 400],
+      "notes": "Sends weekly team summary report to managers",
+      "credentials": {
+        "oAuth2Api": {
+          "id": "PLACEHOLDER_SLACK_CREDENTIAL",
+          "name": "Slack OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://PLACEHOLDER_NEO4J_HOST:7474/db/neo4j/tx/commit",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"statements\": [\n    {\n      \"statement\": \"CREATE (v:TimeframeViolation:Violation {rule: $rule, detected_at: datetime(), owner: $owner, owner_name: $owner_name, violation_count: $violation_count, category: $category})\",\n      \"parameters\": {\n        \"rule\": \"TIMEFRAME-04-GranularityValidation\",\n        \"owner\": \"{{ $json.type === 'owner' ? $json.owner : 'team_summary' }}\",\n        \"owner_name\": \"{{ $json.type === 'owner' ? $json.owner_name : 'Team Summary' }}\",\n        \"violation_count\": {{ $json.type === 'owner' ? $json.violation_count : $json.total_violations }},\n        \"category\": \"granularity\"\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "log-neo4j",
+      "name": "Log Violation to Neo4j",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1650, 300],
+      "notes": "Logs granularity violations to Neo4j for trend analysis",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "PLACEHOLDER_NEO4J_CREDENTIAL",
+          "name": "Neo4j Basic Auth"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Set Scope Variables",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Scope Variables": {
+      "main": [
+        [
+          {
+            "node": "Get Features from ProductBoard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Features from ProductBoard": {
+      "main": [
+        [
+          {
+            "node": "Validate Granularity Rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate Granularity Rules": {
+      "main": [
+        [
+          {
+            "node": "Group Violations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Group Violations": {
+      "main": [
+        [
+          {
+            "node": "If Owner Alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Owner Alert": {
+      "main": [
+        [
+          {
+            "node": "Alert Owner",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Violation to Neo4j",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Manager Report",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Violation to Neo4j",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "productboard-governance",
+      "id": "pb-governance"
+    },
+    {
+      "name": "timeframe-management",
+      "id": "timeframe"
+    }
+  ],
+  "triggerCount": 1,
+  "updatedAt": "2026-01-18T00:00:00.000Z",
+  "versionId": "1"
+}

@@ -1,0 +1,388 @@
+{
+  "name": "TIMEFRAME-05-CapacityCheck",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        },
+        "triggerTimes": {
+          "item": [
+            {
+              "hour": 14,
+              "minute": 0
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "duplicateItem": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "scope-product",
+              "name": "product_filter",
+              "value": "PLACEHOLDER_PRODUCT_ID",
+              "type": "string"
+            },
+            {
+              "id": "scope-team",
+              "name": "team_filter",
+              "value": "PLACEHOLDER_TEAM_ID",
+              "type": "string"
+            },
+            {
+              "id": "owner-threshold",
+              "name": "owner_capacity_threshold",
+              "value": 5,
+              "type": "number"
+            },
+            {
+              "id": "team-threshold",
+              "name": "team_capacity_threshold",
+              "value": 15,
+              "type": "number"
+            },
+            {
+              "id": "slack",
+              "name": "slack_channel",
+              "value": "#PLACEHOLDER_CHANNEL",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-scope",
+      "name": "Set Scope Variables",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [450, 300],
+      "notes": "Configure capacity thresholds:\n- product_filter: ProductBoard product ID\n- team_filter: ProductBoard team ID\n- owner_capacity_threshold: Max features per owner per month (default: 5)\n- team_capacity_threshold: Max features per team per month (default: 15)\n- slack_channel: Target Slack channel"
+    },
+    {
+      "parameters": {
+        "url": "https://api.productboard.com/features",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "status[]",
+              "value": "Planned for delivery"
+            },
+            {
+              "name": "status[]",
+              "value": "In progress"
+            },
+            {
+              "name": "product_id",
+              "value": "={{ $json.product_filter }}"
+            },
+            {
+              "name": "team_id",
+              "value": "={{ $json.team_filter }}"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "paginationMode": "responseContainsNextURL",
+            "nextURL": "={{ $response.body.links?.next }}",
+            "paginationCompleteWhen": "responseEmpty"
+          }
+        }
+      },
+      "id": "get-features",
+      "name": "Get Active Features",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [650, 300],
+      "notes": "Fetches features in active statuses (Planned for delivery, In progress)",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "PLACEHOLDER_PRODUCTBOARD_CREDENTIAL",
+          "name": "ProductBoard - PLACEHOLDER_MANAGER"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Calculate capacity violations\n// Rules:\n// - No owner should have >5 features in the same month (day granularity)\n// - No team should have >15 features in the same month\n\nconst features = $input.all();\nconst ownerThreshold = $('Set Scope Variables').item.json.owner_capacity_threshold;\nconst teamThreshold = $('Set Scope Variables').item.json.team_capacity_threshold;\n\n// Group features by owner + month and team + month\nconst byOwnerMonth = {};\nconst byTeamMonth = {};\n\nfeatures.forEach(item => {\n  const feature = item.json;\n  const timeframe = feature.timeframe || {};\n  \n  if (!timeframe.startDate || timeframe.granularity !== 'day') return;\n  \n  const startDate = new Date(timeframe.startDate);\n  const monthKey = `${startDate.getFullYear()}-${String(startDate.getMonth() + 1).padStart(2, '0')}`;\n  \n  const owner = feature.owner?.email || 'Unassigned';\n  const ownerName = feature.owner?.name || 'Unassigned';\n  const team = feature.teams?.[0]?.name || 'Unknown';\n  const teamId = feature.teams?.[0]?.id || 'unknown';\n  \n  // Group by owner + month\n  const ownerMonthKey = `${owner}|${monthKey}`;\n  if (!byOwnerMonth[ownerMonthKey]) {\n    byOwnerMonth[ownerMonthKey] = {\n      owner: owner,\n      owner_name: ownerName,\n      month: monthKey,\n      features: [],\n      team: team\n    };\n  }\n  byOwnerMonth[ownerMonthKey].features.push({\n    id: feature.id,\n    name: feature.name,\n    url: `https://portal.productboard.com/features/${feature.id}`,\n    start_date: timeframe.startDate\n  });\n  \n  // Group by team + month\n  const teamMonthKey = `${teamId}|${monthKey}`;\n  if (!byTeamMonth[teamMonthKey]) {\n    byTeamMonth[teamMonthKey] = {\n      team: team,\n      team_id: teamId,\n      month: monthKey,\n      features: [],\n      owners: new Set()\n    };\n  }\n  byTeamMonth[teamMonthKey].features.push({\n    id: feature.id,\n    name: feature.name,\n    owner_name: ownerName\n  });\n  byTeamMonth[teamMonthKey].owners.add(ownerName);\n});\n\n// Find violations\nconst violations = [];\n\n// Owner capacity violations\nObject.values(byOwnerMonth).forEach(group => {\n  if (group.features.length > ownerThreshold) {\n    violations.push({\n      json: {\n        type: 'owner',\n        owner: group.owner,\n        owner_name: group.owner_name,\n        team: group.team,\n        month: group.month,\n        feature_count: group.features.length,\n        threshold: ownerThreshold,\n        overload: group.features.length - ownerThreshold,\n        features: group.features\n      }\n    });\n  }\n});\n\n// Team capacity violations\nObject.values(byTeamMonth).forEach(group => {\n  if (group.features.length > teamThreshold) {\n    violations.push({\n      json: {\n        type: 'team',\n        team: group.team,\n        team_id: group.team_id,\n        month: group.month,\n        feature_count: group.features.length,\n        threshold: teamThreshold,\n        overload: group.features.length - teamThreshold,\n        owner_count: group.owners.size,\n        owners: Array.from(group.owners)\n      }\n    });\n  }\n});\n\nreturn violations;"
+      },
+      "id": "calculate-capacity",
+      "name": "Calculate Capacity Violations",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [850, 300],
+      "notes": "Identifies owners and teams exceeding capacity thresholds in any given month"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-type",
+              "leftValue": "={{ $json.type }}",
+              "rightValue": "owner",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-owner-violation",
+      "name": "If Owner Violation",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1050, 300],
+      "notes": "Routes owner capacity violations vs team capacity violations"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Set Scope Variables').item.json.slack_channel }}\",\n  \"text\": \"⚠️ Capacity Overload Alert (Owner)\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"⚠️ Owner Capacity Overload Detected\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Owner:*\\n{{ $json.owner_name }} ({{ $json.owner }})\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Team:*\\n{{ $json.team }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Month:*\\n{{ $json.month }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Feature Count:*\\n{{ $json.feature_count }} ({{ $json.overload }} over limit of {{ $json.threshold }})\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Features in {{ $json.month }}:*\\n{{ $json.features.map(f => `• <${f.url}|${f.name}> (starts ${f.start_date})`).join('\\\\n') }}\"\n      }\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"Consider spreading these features across multiple months or reassigning some to other team members.\"\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "alert-owner",
+      "name": "Alert Owner Overload",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1250, 200],
+      "notes": "Alerts about individual owner capacity overload",
+      "credentials": {
+        "oAuth2Api": {
+          "id": "PLACEHOLDER_SLACK_CREDENTIAL",
+          "name": "Slack OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Set Scope Variables').item.json.slack_channel }}\",\n  \"text\": \"⚠️ Capacity Overload Alert (Team)\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"⚠️ Team Capacity Overload Detected\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Team:*\\n{{ $json.team }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Month:*\\n{{ $json.month }}\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Feature Count:*\\n{{ $json.feature_count }} ({{ $json.overload }} over limit of {{ $json.threshold }})\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Owners Involved:*\\n{{ $json.owner_count }} ({{ $json.owners.join(', ') }})\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Recommendation:*\\nThis team has too many features planned for {{ $json.month }}. Consider:\\n• Spreading work across multiple months\\n• Reprioritizing features\\n• Requesting additional resources\\n• Moving some features to backlog\"\n      }\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"Manager escalation: Please review team capacity and adjust roadmap accordingly.\"\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "alert-team",
+      "name": "Alert Team Overload",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1250, 400],
+      "notes": "Alerts about team-level capacity overload (escalation to manager)",
+      "credentials": {
+        "oAuth2Api": {
+          "id": "PLACEHOLDER_SLACK_CREDENTIAL",
+          "name": "Slack OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate capacity heatmap data for managers\nconst violations = $input.all();\n\nconst ownerViolations = violations.filter(v => v.json.type === 'owner');\nconst teamViolations = violations.filter(v => v.json.type === 'team');\n\n// Calculate summary statistics\nconst totalOwnerViolations = ownerViolations.length;\nconst totalTeamViolations = teamViolations.length;\n\n// Group by month for trend analysis\nconst byMonth = {};\nviolations.forEach(item => {\n  const month = item.json.month;\n  if (!byMonth[month]) {\n    byMonth[month] = {\n      owner_violations: 0,\n      team_violations: 0,\n      total_overload: 0\n    };\n  }\n  if (item.json.type === 'owner') {\n    byMonth[month].owner_violations++;\n  } else {\n    byMonth[month].team_violations++;\n  }\n  byMonth[month].total_overload += item.json.overload;\n});\n\nreturn [{\n  json: {\n    total_owner_violations: totalOwnerViolations,\n    total_team_violations: totalTeamViolations,\n    total_violations: violations.length,\n    by_month: byMonth,\n    owner_threshold: $('Set Scope Variables').item.json.owner_capacity_threshold,\n    team_threshold: $('Set Scope Variables').item.json.team_capacity_threshold\n  }\n}];"
+      },
+      "id": "generate-heatmap",
+      "name": "Generate Capacity Heatmap",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1450, 300],
+      "notes": "Generates summary statistics and heatmap data for manager reporting"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Set Scope Variables').item.json.slack_channel }}\",\n  \"text\": \"📊 Daily Capacity Report\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"📊 Capacity Overload Summary\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Owner Violations:*\\n{{ $json.total_owner_violations }} (limit: {{ $json.owner_threshold }} features/month)\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Team Violations:*\\n{{ $json.total_team_violations }} (limit: {{ $json.team_threshold }} features/month)\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Breakdown by Month:*\\n{{ Object.entries($json.by_month).map(([month, data]) => `• *${month}*: ${data.owner_violations + data.team_violations} violations (${data.total_overload} features over capacity)`).join('\\\\n') }}\"\n      }\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"Individual owners and teams have been notified. Review capacity planning and adjust roadmap.\"\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "manager-report",
+      "name": "Send Manager Report",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1650, 300],
+      "notes": "Sends daily capacity summary to managers",
+      "credentials": {
+        "oAuth2Api": {
+          "id": "PLACEHOLDER_SLACK_CREDENTIAL",
+          "name": "Slack OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://PLACEHOLDER_NEO4J_HOST:7474/db/neo4j/tx/commit",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"statements\": [\n    {\n      \"statement\": \"CREATE (v:CapacityViolation:Violation {rule: $rule, detected_at: datetime(), type: $type, entity: $entity, month: $month, feature_count: $feature_count, threshold: $threshold, overload: $overload})\",\n      \"parameters\": {\n        \"rule\": \"TIMEFRAME-05-CapacityCheck\",\n        \"type\": \"{{ $json.type }}\",\n        \"entity\": \"{{ $json.type === 'owner' ? $json.owner : $json.team }}\",\n        \"month\": \"{{ $json.month }}\",\n        \"feature_count\": {{ $json.feature_count }},\n        \"threshold\": {{ $json.threshold }},\n        \"overload\": {{ $json.overload }}\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "log-neo4j",
+      "name": "Log Violation to Neo4j",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1450, 500],
+      "notes": "Logs capacity violations to Neo4j for trend analysis",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "PLACEHOLDER_NEO4J_CREDENTIAL",
+          "name": "Neo4j Basic Auth"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Set Scope Variables",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Scope Variables": {
+      "main": [
+        [
+          {
+            "node": "Get Active Features",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Active Features": {
+      "main": [
+        [
+          {
+            "node": "Calculate Capacity Violations",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Calculate Capacity Violations": {
+      "main": [
+        [
+          {
+            "node": "If Owner Violation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Owner Violation": {
+      "main": [
+        [
+          {
+            "node": "Alert Owner Overload",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Generate Capacity Heatmap",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Violation to Neo4j",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Alert Team Overload",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Generate Capacity Heatmap",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Violation to Neo4j",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Capacity Heatmap": {
+      "main": [
+        [
+          {
+            "node": "Send Manager Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "productboard-governance",
+      "id": "pb-governance"
+    },
+    {
+      "name": "timeframe-management",
+      "id": "timeframe"
+    }
+  ],
+  "triggerCount": 1,
+  "updatedAt": "2026-01-18T00:00:00.000Z",
+  "versionId": "1"
+}

@@ -1,0 +1,394 @@
+{
+  "name": "TIMEFRAME-02-StaleTimeframes",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 24
+            }
+          ]
+        },
+        "triggerTimes": {
+          "item": [
+            {
+              "hour": 10,
+              "minute": 0
+            }
+          ]
+        }
+      },
+      "id": "schedule-trigger",
+      "name": "Schedule Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [250, 300]
+    },
+    {
+      "parameters": {
+        "mode": "manual",
+        "duplicateItem": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "scope-product",
+              "name": "product_filter",
+              "value": "PLACEHOLDER_PRODUCT_ID",
+              "type": "string"
+            },
+            {
+              "id": "scope-team",
+              "name": "team_filter",
+              "value": "PLACEHOLDER_TEAM_ID",
+              "type": "string"
+            },
+            {
+              "id": "scope-owner",
+              "name": "owner_filter",
+              "value": "PLACEHOLDER_OWNER_EMAIL",
+              "type": "string"
+            },
+            {
+              "id": "stale-threshold",
+              "name": "stale_days",
+              "value": 30,
+              "type": "number"
+            },
+            {
+              "id": "slack",
+              "name": "slack_channel",
+              "value": "#PLACEHOLDER_CHANNEL",
+              "type": "string"
+            },
+            {
+              "id": "auto-correct",
+              "name": "auto_archive_enabled",
+              "value": false,
+              "type": "boolean"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "set-scope",
+      "name": "Set Scope Variables",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [450, 300],
+      "notes": "Configure scope filters:\n- product_filter: ProductBoard product ID\n- team_filter: ProductBoard team ID\n- owner_filter: Owner email\n- stale_days: Days since last update to consider stale (default: 30)\n- slack_channel: Target Slack channel\n- auto_archive_enabled: If true, auto-archive stale items >30 days"
+    },
+    {
+      "parameters": {
+        "url": "https://api.productboard.com/features",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "status[]",
+              "value": "Discovery"
+            },
+            {
+              "name": "status[]",
+              "value": "Backlog"
+            },
+            {
+              "name": "status[]",
+              "value": "Planned for delivery"
+            },
+            {
+              "name": "status[]",
+              "value": "In progress"
+            },
+            {
+              "name": "product_id",
+              "value": "={{ $json.product_filter }}"
+            },
+            {
+              "name": "team_id",
+              "value": "={{ $json.team_filter }}"
+            },
+            {
+              "name": "owner",
+              "value": "={{ $json.owner_filter }}"
+            }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "paginationMode": "responseContainsNextURL",
+            "nextURL": "={{ $response.body.links?.next }}",
+            "paginationCompleteWhen": "responseEmpty"
+          }
+        }
+      },
+      "id": "get-features",
+      "name": "Get Features from ProductBoard",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [650, 300],
+      "notes": "Fetches features from ProductBoard API that are NOT in Done status",
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "PLACEHOLDER_PRODUCTBOARD_CREDENTIAL",
+          "name": "ProductBoard - PLACEHOLDER_MANAGER"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Filter features with past end dates (stale timeframes)\nconst features = $input.all();\nconst today = new Date();\ntoday.setHours(0, 0, 0, 0);\n\n// Stale days threshold from scope\nconst staleDaysThreshold = $('Set Scope Variables').item.json.stale_days;\n\n// Filter for stale timeframes\nconst violations = features.filter(feature => {\n  const data = feature.json;\n  const timeframe = data.timeframe || {};\n  \n  if (!timeframe.endDate) return false;\n  \n  const endDate = new Date(timeframe.endDate);\n  endDate.setHours(0, 0, 0, 0);\n  \n  // Check if end date is in the past\n  return endDate < today;\n}).map(feature => {\n  const data = feature.json;\n  const endDate = new Date(data.timeframe.endDate);\n  const daysPast = Math.floor((today - endDate) / (1000 * 60 * 60 * 24));\n  const lastUpdated = data.updatedAt ? new Date(data.updatedAt) : null;\n  const daysSinceUpdate = lastUpdated ? Math.floor((today - lastUpdated) / (1000 * 60 * 60 * 24)) : 999;\n  \n  return {\n    json: {\n      id: data.id,\n      name: data.name,\n      status: data.status?.name || 'Unknown',\n      owner: data.owner?.email || 'Unassigned',\n      owner_name: data.owner?.name || 'Unassigned',\n      product: data.product?.name || 'Unknown',\n      team: data.teams?.[0]?.name || 'Unknown',\n      url: `https://portal.productboard.com/features/${data.id}`,\n      end_date: data.timeframe.endDate,\n      days_past: daysPast,\n      last_updated: data.updatedAt,\n      days_since_update: daysSinceUpdate,\n      is_very_stale: daysSinceUpdate > staleDaysThreshold,\n      stale_threshold: staleDaysThreshold\n    }\n  };\n});\n\nreturn violations;"
+      },
+      "id": "filter-stale",
+      "name": "Filter Stale Timeframes",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [850, 300],
+      "notes": "Filters features with end dates in the past and calculates staleness metrics"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "check-stale",
+              "leftValue": "={{ $json.is_very_stale }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "if-very-stale",
+      "name": "If Very Stale (>30 days)",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [1050, 300],
+      "notes": "Routes very stale items (>30 days since last update) for potential auto-archiving"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Group violations by owner for reporting\nconst violations = $input.all();\n\nconst byOwner = {};\nviolations.forEach(item => {\n  const owner = item.json.owner;\n  if (!byOwner[owner]) {\n    byOwner[owner] = {\n      owner: owner,\n      owner_name: item.json.owner_name,\n      features: []\n    };\n  }\n  byOwner[owner].features.push({\n    id: item.json.id,\n    name: item.json.name,\n    status: item.json.status,\n    url: item.json.url,\n    end_date: item.json.end_date,\n    days_past: item.json.days_past,\n    days_since_update: item.json.days_since_update\n  });\n});\n\nreturn Object.values(byOwner).map(group => ({\n  json: {\n    owner: group.owner,\n    owner_name: group.owner_name,\n    violation_count: group.features.length,\n    features: group.features\n  }\n}));"
+      },
+      "id": "group-by-owner-recent",
+      "name": "Group Recent Stale (Alert)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 200],
+      "notes": "Groups recently stale features for owner notification"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Group very stale violations for archiving consideration\nconst violations = $input.all();\n\nconst byOwner = {};\nviolations.forEach(item => {\n  const owner = item.json.owner;\n  if (!byOwner[owner]) {\n    byOwner[owner] = {\n      owner: owner,\n      owner_name: item.json.owner_name,\n      features: [],\n      auto_archive_enabled: $('Set Scope Variables').item.json.auto_archive_enabled\n    };\n  }\n  byOwner[owner].features.push({\n    id: item.json.id,\n    name: item.json.name,\n    status: item.json.status,\n    url: item.json.url,\n    end_date: item.json.end_date,\n    days_past: item.json.days_past,\n    days_since_update: item.json.days_since_update\n  });\n});\n\nreturn Object.values(byOwner).map(group => ({\n  json: {\n    owner: group.owner,\n    owner_name: group.owner_name,\n    violation_count: group.features.length,\n    features: group.features,\n    auto_archive_enabled: group.auto_archive_enabled\n  }\n}));"
+      },
+      "id": "group-by-owner-stale",
+      "name": "Group Very Stale (Archive)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1250, 400],
+      "notes": "Groups very stale features for archiving consideration"
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Set Scope Variables').item.json.slack_channel }}\",\n  \"text\": \"⏰ Stale Timeframes Alert\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"⏰ Stale Timeframes Detected\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Owner:*\\n{{ $json.owner_name }} ({{ $json.owner }})\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Count:*\\n{{ $json.violation_count }} features with past end dates\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Features with Past End Dates:*\\n{{ $json.features.map(f => `• <${f.url}|${f.name}> (ended ${f.days_past} days ago, last updated ${f.days_since_update} days ago)`).join('\\\\n') }}\"\n      }\n    },\n    {\n      \"type\": \"context\",\n      \"elements\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"Please either move these features to 'Done' status or update their timeframes to future dates.\"\n        }\n      ]\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "alert-owner-recent",
+      "name": "Alert Owner - Update Timeframes",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1450, 200],
+      "notes": "Alerts owner to update recently stale features",
+      "credentials": {
+        "oAuth2Api": {
+          "id": "PLACEHOLDER_SLACK_CREDENTIAL",
+          "name": "Slack OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://slack.com/api/chat.postMessage",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "oAuth2Api",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"channel\": \"{{ $('Set Scope Variables').item.json.slack_channel }}\",\n  \"text\": \"🗄️ Very Stale Timeframes - Archiving Recommended\",\n  \"blocks\": [\n    {\n      \"type\": \"header\",\n      \"text\": {\n        \"type\": \"plain_text\",\n        \"text\": \"🗄️ Very Stale Timeframes (>30 days)\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"fields\": [\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Owner:*\\n{{ $json.owner_name }} ({{ $json.owner }})\"\n        },\n        {\n          \"type\": \"mrkdwn\",\n          \"text\": \"*Count:*\\n{{ $json.violation_count }} features\"\n        }\n      ]\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"*Features Not Updated in >30 Days:*\\n{{ $json.features.map(f => `• <${f.url}|${f.name}> (ended ${f.days_past} days ago, last updated ${f.days_since_update} days ago)`).join('\\\\n') }}\"\n      }\n    },\n    {\n      \"type\": \"section\",\n      \"text\": {\n        \"type\": \"mrkdwn\",\n        \"text\": \"{{ $json.auto_archive_enabled ? '*Auto-Archive ENABLED:* These features will be automatically archived.' : '*Auto-Archive DISABLED:* Please manually review and archive or update these features.' }}\"\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "alert-archive",
+      "name": "Alert Owner - Archive Consideration",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1450, 400],
+      "notes": "Alerts about very stale features that should be archived",
+      "credentials": {
+        "oAuth2Api": {
+          "id": "PLACEHOLDER_SLACK_CREDENTIAL",
+          "name": "Slack OAuth2"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://PLACEHOLDER_NEO4J_HOST:7474/db/neo4j/tx/commit",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBasicAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"statements\": [\n    {\n      \"statement\": \"CREATE (v:TimeframeViolation:Violation {rule: $rule, detected_at: datetime(), owner: $owner, owner_name: $owner_name, violation_count: $violation_count, category: $category, details: $details})\",\n      \"parameters\": {\n        \"rule\": \"TIMEFRAME-02-StaleTimeframes\",\n        \"owner\": \"{{ $json.owner }}\",\n        \"owner_name\": \"{{ $json.owner_name }}\",\n        \"violation_count\": {{ $json.violation_count }},\n        \"category\": \"stale\",\n        \"details\": {{ $json.features }}\n      }\n    }\n  ]\n}",
+        "options": {}
+      },
+      "id": "log-neo4j",
+      "name": "Log Violation to Neo4j",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1650, 300],
+      "notes": "Logs stale timeframe violations to Neo4j",
+      "credentials": {
+        "httpBasicAuth": {
+          "id": "PLACEHOLDER_NEO4J_CREDENTIAL",
+          "name": "Neo4j Basic Auth"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Schedule Trigger": {
+      "main": [
+        [
+          {
+            "node": "Set Scope Variables",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Set Scope Variables": {
+      "main": [
+        [
+          {
+            "node": "Get Features from ProductBoard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Get Features from ProductBoard": {
+      "main": [
+        [
+          {
+            "node": "Filter Stale Timeframes",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Filter Stale Timeframes": {
+      "main": [
+        [
+          {
+            "node": "If Very Stale (>30 days)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "If Very Stale (>30 days)": {
+      "main": [
+        [
+          {
+            "node": "Group Recent Stale (Alert)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Group Very Stale (Archive)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Group Recent Stale (Alert)": {
+      "main": [
+        [
+          {
+            "node": "Alert Owner - Update Timeframes",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Violation to Neo4j",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Group Very Stale (Archive)": {
+      "main": [
+        [
+          {
+            "node": "Alert Owner - Archive Consideration",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Log Violation to Neo4j",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true,
+    "callerPolicy": "workflowsFromSameOwner",
+    "errorWorkflow": ""
+  },
+  "staticData": null,
+  "tags": [
+    {
+      "name": "productboard-governance",
+      "id": "pb-governance"
+    },
+    {
+      "name": "timeframe-management",
+      "id": "timeframe"
+    }
+  ],
+  "triggerCount": 1,
+  "updatedAt": "2026-01-18T00:00:00.000Z",
+  "versionId": "1"
+}
